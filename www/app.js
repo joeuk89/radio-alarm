@@ -29,13 +29,14 @@ const native = window.Capacitor && window.Capacitor.nativePromise ? window.Capac
 // Opened in an ordinary browser there is no native side; pretend, so the layout can be looked at.
 const mock = {
   alarms: [
-    { id: 1, hour: 7, minute: 0, enabled: true, days: [true, true, true, true, true, false, false], stationName: 'BBC Radio 4', stationUrl: 'radio4', stationHls: true, startVolume: 5, endVolume: 60, rampSeconds: 180, snoozeMinutes: 9, next: Date.now() + 8 * 3600000 },
+    { id: 1, hour: 7, minute: 0, enabled: true, days: [true, true, true, true, true, false, false], stationName: 'BBC Radio 4', stationUrl: 'radio4', stationHls: true, startVolume: 5, endVolume: 60, rampSeconds: 180, snoozeMinutes: 9, quick: false, quickMinutes: 25, triggerAt: 0, fired: false, skipDate: '', fallbackEnabled: false, fallbackAfterMinutes: 10, fallbackSound: 'chime', fallbackVolume: 70 },
   ],
+  failureTone: 'chime',
   favourites: [
     { name: 'BBC Radio 4', url: 'radio4', hls: true, detail: 'United Kingdom · Talk, news' },
     { name: 'BBC World Service', url: 'ws', hls: true, detail: 'United Kingdom · News, talk' },
   ],
-  nextTrigger: Date.now() + 8 * 3600000, snoozeUntil: 0, ringing: false,
+  nextTrigger: 0, snoozeUntil: 0, ringing: false,
   checks: { exactAlarms: true, notifications: true, fullScreen: true, battery: false },
   preview: { status: 'idle', url: '' },
 };
@@ -43,16 +44,38 @@ const mock = {
 function mockCall(method, o) {
   if (method === 'saveAlarm') {
     const a = clone(o.alarm);
+    if (a.quick) { mock.quickTemplate = clone(a); delete mock.quickTemplate.id; }
     if (!a.id) { a.id = Math.max(0, ...mock.alarms.map((x) => x.id)) + 1; mock.alarms.push(a); }
     else mock.alarms = mock.alarms.map((x) => (x.id === a.id ? a : x));
   }
-  if (method === 'setEnabled') mock.alarms.forEach((x) => { if (x.id === o.id) x.enabled = o.enabled; });
+  if (method === 'setEnabled') mock.alarms.forEach((x) => { if (x.id === o.id) { x.enabled = o.enabled; x.skipDate = ''; } });
+  if (method === 'skipNext') mock.alarms.forEach((x) => { if (x.id === o.id) x.skipDate = o.skip ? 'next' : ''; });
+  if (method === 'setFailureTone') mock.failureTone = o.sound;
   if (method === 'deleteAlarm') mock.alarms = mock.alarms.filter((x) => x.id !== o.id);
   if (method === 'setFavourites') mock.favourites = clone(o.favourites);
   if (method === 'testAlarm') return { scheduled: true, at: Date.now() + o.seconds * 1000 };
   if (method === 'previewStart') mock.preview = { status: 'playing', url: o.url };
   if (method === 'previewStop') mock.preview = { status: 'idle', url: '' };
-  if (method.startsWith('preview')) return mock.preview;
+  if (method.startsWith('preview') && method !== 'previewAlarm') return mock.preview;
+  // Work out roughly what the native side would: when each alarm next rings.
+  const now = Date.now();
+  const occurrences = (a) => {
+    if (a.quick) return a.triggerAt > now ? [a.triggerAt] : [];
+    const list = [];
+    for (let i = 0; i < 15 && list.length < 2; i++) {
+      const d = new Date(now); d.setDate(d.getDate() + i); d.setHours(a.hour, a.minute, 0, 0);
+      const repeats = a.days.some(Boolean);
+      if (d.getTime() > now && (!repeats || a.days[(d.getDay() + 6) % 7])) list.push(d.getTime());
+    }
+    return list;
+  };
+  mock.nextTrigger = 0;
+  for (const a of mock.alarms) {
+    const [first, second] = a.enabled ? occurrences(a) : [];
+    a.skipped = a.skipDate && a.days.some(Boolean) ? first || 0 : 0;
+    a.next = (a.skipped ? second : first) || 0;
+    if (a.next && (!mock.nextTrigger || a.next < mock.nextTrigger)) mock.nextTrigger = a.next;
+  }
   return clone(mock);
 }
 
@@ -73,10 +96,18 @@ let results = null;    // station search results, or null before any search
 let searchSeq = 0;
 let searchTimer = null;
 
+let editInfo = { next: 0, skipped: 0, enabled: false }; // what the saved alarm is due to do
+let quickTouched = false; // has the length of a quick alarm been changed in the editor?
+let soundTarget = '';     // what the sound picker is choosing: 'fallback' or 'failure'
+let tonePlaying = '';
+
 function openEditor(alarm) {
+  editInfo = { next: alarm.next || 0, skipped: alarm.skipped || 0, enabled: !!alarm.enabled };
   delete alarm.next;
+  delete alarm.skipped;
   draft = alarm;
   draftOriginal = JSON.stringify(alarm);
+  quickTouched = !alarm.id;
   go('edit');
 }
 
@@ -87,8 +118,38 @@ function newAlarm() {
     days: [true, true, true, true, true, false, false],
     stationName: fav.name, stationUrl: fav.url, stationHls: !!fav.hls,
     startVolume: 5, endVolume: 60, rampSeconds: 180, snoozeMinutes: 9,
+    quick: false, quickMinutes: 25, triggerAt: 0, fired: false, skipDate: '',
+    fallbackEnabled: false, fallbackAfterMinutes: 10,
+    fallbackSound: (state && state.failureTone) || 'chime', fallbackVolume: 70,
   };
 }
+
+// A quick alarm starts from the settings of the last one, so a repeat nap is two taps.
+function newQuickAlarm() {
+  return Object.assign(newAlarm(), (state && state.quickTemplate) || {}, {
+    id: 0, enabled: true, quick: true, triggerAt: 0, fired: false, skipDate: '',
+    days: [false, false, false, false, false, false, false],
+  });
+}
+
+const when = (ms) => `${dayFmt.format(new Date(ms))} ${timeFmt.format(new Date(ms))}`;
+
+function duration(mins) {
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const m = mins % 60;
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+
+const TONES = [
+  { key: 'chime', name: 'Rising chime', detail: 'Three soft notes upwards' },
+  { key: 'falling', name: 'Falling chime', detail: 'The same three notes, downwards' },
+  { key: 'two_bells', name: 'Two bells', detail: 'Two slow, ringing notes' },
+  { key: 'pentatonic', name: 'Five-note rise', detail: 'A quicker run of five notes' },
+  { key: 'swell', name: 'Soft swell', detail: 'Two chords that fade in' },
+  { key: 'music_box', name: 'Music box', detail: 'A light, higher phrase' },
+];
+const toneName = (key) => (TONES.find((t) => t.key === key) || TONES[0]).name;
 
 function daysSummary(days) {
   const on = days.map((d, i) => (d ? i : -1)).filter((i) => i >= 0);
@@ -108,7 +169,7 @@ function rampSummary(a) {
 // ---- Navigation -----------------------------------------------------------------------------
 // Each screen is a history entry, so the phone's back gesture works.
 
-const VIEWS = ['home', 'edit', 'stations', 'setup'];
+const VIEWS = ['home', 'edit', 'stations', 'sounds', 'setup'];
 
 function go(name) { location.hash = name; }
 function back() { history.back(); }
@@ -120,7 +181,12 @@ function route() {
     history.replaceState(null, '', location.pathname);
     name = 'home';
   }
+  if (name === 'sounds' && (!soundTarget || (soundTarget === 'fallback' && !draft))) {
+    history.replaceState(null, '', location.pathname);
+    name = 'home';
+  }
   if (view === 'stations' && name !== 'stations') stopPreview();
+  if (view === 'sounds' && name !== 'sounds') stopTone();
   // Leaving the editor ends any alarm preview that is still playing.
   if (view === 'edit' && name === 'home') call('stopAlarmPreview');
   view = name;
@@ -135,7 +201,8 @@ function tick() {
   const now = new Date();
   $('clock').textContent = timeFmt.format(now);
   $('date').textContent = dateFmt.format(now).replace(',', '');
-  renderNext();
+  if (view === 'home' && state) renderHome(); else renderNext();
+  if (view === 'edit') renderEdit();
   // Run again just after the next minute starts, so the clock never lags.
   setTimeout(tick, 60000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
 }
@@ -161,12 +228,7 @@ function renderNext() {
     action.hidden = false;
   } else if (state.nextTrigger > now) {
     const mins = Math.max(1, Math.round((state.nextTrigger - now) / 60000));
-    const d = Math.floor(mins / 1440);
-    const h = Math.floor((mins % 1440) / 60);
-    const m = mins % 60;
-    const inText = d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
-    const at = new Date(state.nextTrigger);
-    line.textContent = `Next alarm in ${inText} · ${dayFmt.format(at)} ${timeFmt.format(at)}`;
+    line.textContent = `Next alarm in ${duration(mins)} · ${when(state.nextTrigger)}`;
   } else {
     line.textContent = state.alarms.length ? 'No alarms on' : 'No alarms yet';
   }
@@ -175,15 +237,41 @@ function renderNext() {
 function renderHome() {
   const box = $('alarms');
   box.replaceChildren();
-  const alarms = state.alarms.slice().sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  // Quick alarms first (soonest on top), then the rest by time of day.
+  const order = (x) => (x.quick ? x.triggerAt - 1e15 : x.hour * 60 + x.minute);
+  const alarms = state.alarms.slice().sort((x, y) => order(x) - order(y));
+  const now = Date.now();
 
   if (!alarms.length) {
     box.appendChild(el('p', 'card empty muted', 'Add an alarm to wake up to the radio.'));
   }
   for (const a of alarms) {
     const card = el('div', 'card alarm-card' + (a.enabled ? '' : ' off'));
-
+    const main = el('div', 'alarm-main');
     const open = el('button', 'alarm-open');
+
+    if (a.quick) {
+      const at = new Date(a.triggerAt);
+      let status = `in ${duration(Math.max(1, Math.round((a.triggerAt - now) / 60000)))}`;
+      if (a.fired) status = state.ringing ? 'ringing' : state.snoozeUntil > now ? 'snoozed' : 'finished';
+      open.appendChild(el('span', 'tag', 'Quick alarm'));
+      open.appendChild(el('div', 'alarm-time', timeFmt.format(at)));
+      open.appendChild(el('div', 'alarm-station ellipsis', a.stationName));
+      open.appendChild(el('div', 'muted small', `Rings ${status} · ${rampSummary(a)}`));
+      main.appendChild(open);
+      if (!a.fired) {
+        open.addEventListener('click', () => { openEditor(clone(a)); });
+        const cancel = el('button', 'dismiss');
+        cancel.innerHTML = ICON_CROSS;
+        cancel.setAttribute('aria-label', `Cancel the quick alarm at ${timeFmt.format(at)}`);
+        cancel.addEventListener('click', () => call('deleteAlarm', { id: a.id }).then(render));
+        main.appendChild(cancel);
+      }
+      card.appendChild(main);
+      box.appendChild(card);
+      continue;
+    }
+
     open.appendChild(el('div', 'alarm-time', `${pad(a.hour)}:${pad(a.minute)}`));
     open.appendChild(el('div', 'alarm-station ellipsis', a.stationName));
     open.appendChild(el('div', 'muted small', `${daysSummary(a.days)} · ${a.enabled ? rampSummary(a) : 'off'}`));
@@ -198,7 +286,24 @@ function renderHome() {
     toggle.appendChild(track);
     toggle.addEventListener('click', () => call('setEnabled', { id: a.id, enabled: !a.enabled }).then(afterSave));
 
-    card.append(open, toggle);
+    main.append(open, toggle);
+    card.appendChild(main);
+
+    // Skip once: leave out just the next occurrence of a repeating alarm.
+    if (a.enabled && a.days.some(Boolean) && (a.skipped || a.next)) {
+      const foot = el('div', 'alarm-foot');
+      const link = el('button', 'link');
+      if (a.skipped) {
+        foot.appendChild(el('span', 'accent-text ellipsis',
+          `Skipping ${when(a.skipped)}` + (a.next ? ` · next ${when(a.next)}` : '')));
+        link.textContent = 'Undo';
+      } else {
+        link.textContent = `Skip ${when(a.next)}`;
+      }
+      link.addEventListener('click', () => call('skipNext', { id: a.id, skip: !a.skipped }).then(afterSave));
+      foot.appendChild(link);
+      card.appendChild(foot);
+    }
     box.appendChild(card);
   }
 
@@ -217,7 +322,25 @@ function afterSave(result) {
 
 function renderEdit() {
   if (!draft) return;
-  $('editTitle').textContent = draft.id ? 'Edit alarm' : 'New alarm';
+  $('editTitle').textContent = draft.quick ? 'Quick alarm' : draft.id ? 'Edit alarm' : 'New alarm';
+  $('editTimeWrap').hidden = draft.quick;
+  $('editRepeat').hidden = draft.quick;
+  $('editQuick').hidden = !draft.quick;
+  if (draft.quick) {
+    const input = $('editQuickMinutes');
+    if (document.activeElement !== input) input.value = String(draft.quickMinutes);
+    const chips = $('editQuickChips');
+    chips.replaceChildren();
+    for (const m of QUICK_PRESETS) {
+      const chip = el('button', 'chip', String(m));
+      chip.setAttribute('aria-pressed', String(m === draft.quickMinutes));
+      chip.setAttribute('aria-label', `${m} minutes`);
+      chip.addEventListener('click', () => { input.blur(); setQuickMinutes(m); });
+      chips.appendChild(chip);
+    }
+    const at = quickTouched ? Date.now() + draft.quickMinutes * 60000 : draft.triggerAt;
+    $('editQuickNote').textContent = `Rings at ${timeFmt.format(new Date(at))}, then deletes itself once stopped`;
+  }
   const time = `${pad(draft.hour)}:${pad(draft.minute)}`;
   $('editTimeText').textContent = time;
   if ($('editTime').value !== time) $('editTime').value = time;
@@ -247,8 +370,79 @@ function renderEdit() {
   $('rampMinutesValue').textContent = draft.rampSeconds ? Math.round(draft.rampSeconds / 60) + ' min' : 'Off';
   $('snoozeMinutesValue').textContent = draft.snoozeMinutes + ' min';
 
+  // Skip once is offered for a saved, repeating alarm whose time and days are not being changed.
+  const skipRow = $('editSkip');
+  const canSkip = !!draft.id && !draft.quick && editInfo.enabled && !scheduleChanged()
+    && draft.days.some(Boolean) && !!(editInfo.skipped || editInfo.next);
+  skipRow.hidden = !canSkip;
+  if (canSkip) {
+    $('editSkipText').textContent = editInfo.skipped
+      ? `Skipping ${when(editInfo.skipped)}`
+      : `Next: ${when(editInfo.next)}`;
+    $('editSkipAction').textContent = editInfo.skipped ? 'Undo' : 'Skip';
+  }
+
+  $('fallbackEnabled').setAttribute('aria-checked', String(draft.fallbackEnabled));
+  $('fallbackOptions').hidden = !draft.fallbackEnabled;
+  sliders.fallbackAfter.set(draft.fallbackAfterMinutes);
+  sliders.fallbackVolume.set(draft.fallbackVolume);
+  $('fallbackAfterValue').textContent = draft.fallbackAfterMinutes + ' min';
+  $('fallbackVolumeValue').textContent = draft.fallbackVolume + '%';
+  $('fallbackSoundName').textContent = toneName(draft.fallbackSound);
+  const rampMinutes = Math.round(draft.rampSeconds / 60);
+  const early = draft.endVolume > draft.startVolume && draft.fallbackAfterMinutes * 60 < draft.rampSeconds;
+  $('fallbackWarning').hidden = !early;
+  $('fallbackWarning').textContent = `Starts before the radio reaches full volume (the ramp takes ${rampMinutes} min).`;
+
   $('editDelete').hidden = !draft.id;
 }
+
+const QUICK_PRESETS = [10, 20, 25, 30, 45, 60, 90];
+
+function setQuickMinutes(minutes) {
+  draft.quickMinutes = Math.max(1, Math.min(720, Math.round(minutes)));
+  quickTouched = true;
+  renderEdit();
+}
+$('editQuickMinutes').addEventListener('input', (e) => {
+  const v = Number(e.target.value);
+  if (e.target.value !== '' && Number.isFinite(v) && v >= 1) setQuickMinutes(v);
+});
+$('editQuickMinutes').addEventListener('blur', renderEdit);
+$('editQuickMinutes').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+
+function scheduleChanged() {
+  const before = JSON.parse(draftOriginal);
+  return before.hour !== draft.hour || before.minute !== draft.minute
+    || JSON.stringify(before.days) !== JSON.stringify(draft.days);
+}
+
+// Skipping takes effect straight away; it is not one of the changes that Save or Cancel decide.
+$('editSkip').addEventListener('click', () => {
+  call('skipNext', { id: draft.id, skip: !editInfo.skipped }).then((result) => {
+    state = result;
+    scheduleFailed = result.scheduled === false;
+    const saved = result.alarms.find((x) => x.id === draft.id);
+    if (!saved || !draft) return;
+    editInfo = { next: saved.next || 0, skipped: saved.skipped || 0, enabled: !!saved.enabled };
+    const before = JSON.parse(draftOriginal);
+    before.skipDate = saved.skipDate;
+    draftOriginal = JSON.stringify(before);
+    draft.skipDate = saved.skipDate;
+    renderEdit();
+  });
+});
+
+$('fallbackEnabled').addEventListener('click', () => {
+  draft.fallbackEnabled = !draft.fallbackEnabled;
+  // Default to starting a little after the radio has reached full volume.
+  if (draft.fallbackEnabled && draft.fallbackAfterMinutes * 60 < draft.rampSeconds) {
+    draft.fallbackAfterMinutes = Math.min(60, Math.round(draft.rampSeconds / 60) + 5);
+  }
+  renderEdit();
+});
+$('fallbackSound').addEventListener('click', () => { soundTarget = 'fallback'; go('sounds'); });
+$('fallbackPreview').addEventListener('click', () => call('previewAlarm', { alarm: draft, fallbackNow: true }));
 
 $('editTime').addEventListener('change', (e) => {
   const [h, m] = e.target.value.split(':').map(Number);
@@ -332,6 +526,8 @@ const sliders = {
   }),
   rampMinutes: makeSlider('rampMinutes', (v) => { draft.rampSeconds = v * 60; renderEdit(); }),
   snoozeMinutes: makeSlider('snoozeMinutes', (v) => { draft.snoozeMinutes = v; renderEdit(); }),
+  fallbackAfter: makeSlider('fallbackAfter', (v) => { draft.fallbackAfterMinutes = v; renderEdit(); }),
+  fallbackVolume: makeSlider('fallbackVolume', (v) => { draft.fallbackVolume = v; renderEdit(); }),
 };
 
 $('editStation').addEventListener('click', () => go('stations'));
@@ -341,6 +537,16 @@ $('editCancelBottom').addEventListener('click', back);
 function saveDraft() {
   // Saving an alarm switches it on: that is nearly always what was meant.
   draft.enabled = true;
+  if (draft.quick) {
+    // Count from the moment of saving, unless an existing quick alarm's length was left alone.
+    if (quickTouched || !draft.triggerAt) draft.triggerAt = Date.now() + draft.quickMinutes * 60000;
+    const at = new Date(draft.triggerAt);
+    draft.hour = at.getHours();
+    draft.minute = at.getMinutes();
+  } else if (scheduleChanged()) {
+    // A skip belonged to the old time and days.
+    draft.skipDate = '';
+  }
   call('saveAlarm', { alarm: draft }).then((result) => {
     draft = null;
     state = result;
@@ -352,7 +558,7 @@ $('editSave').addEventListener('click', saveDraft);
 $('editSaveBottom').addEventListener('click', saveDraft);
 
 $('editDelete').addEventListener('click', () => {
-  ask(`Delete the ${pad(draft.hour)}:${pad(draft.minute)} alarm?`, [
+  ask(draft.quick ? 'Delete this quick alarm?' : `Delete the ${pad(draft.hour)}:${pad(draft.minute)} alarm?`, [
     { label: 'Keep', value: false },
     { label: 'Delete', value: true, kind: 'destructive' },
   ]).then((yes) => {
@@ -424,6 +630,7 @@ const ICON_PLAY = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 2
 const ICON_STOP = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"></rect></svg>';
 const ICON_STAR_ON = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 3 14.8 9 21.3 9.6 16.4 14 17.9 20.5 12 17.1 6.1 20.5 7.6 14 2.7 9.6 9.2 9"></polygon></svg>';
 const ICON_STAR_OFF = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><polygon points="12 3 14.8 9 21.3 9.6 16.4 14 17.9 20.5 12 17.1 6.1 20.5 7.6 14 2.7 9.6 9.2 9"></polygon></svg>';
+const ICON_CROSS = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>';
 const ICON_TICK = '<svg class="mark" viewBox="0 0 24 24" fill="none" stroke="#E8E4DC" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Chosen"><polyline points="5 12 10 17 19 7"></polyline></svg>';
 const ICON_WARN = '<svg class="mark" viewBox="0 0 24 24" fill="none" stroke="#E8A33D" stroke-width="2" stroke-linecap="round" role="img" aria-label="Needs fixing"><circle cx="12" cy="12" r="9"></circle><line x1="12" y1="7.5" x2="12" y2="13"></line><line x1="12" y1="16.5" x2="12" y2="16.6"></line></svg>';
 
@@ -581,6 +788,61 @@ $('search').addEventListener('input', (e) => {
 });
 $('search').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
 
+// ---- Sound picker ---------------------------------------------------------------------------
+
+function renderSounds() {
+  const failure = soundTarget === 'failure';
+  const chosen = failure ? state.failureTone : draft.fallbackSound;
+  $('soundsTitle').textContent = failure ? 'Failure tone' : 'Fallback sound';
+  $('soundsIntro').textContent = failure
+    ? 'Played by every alarm when its station fails or goes silent, until the station comes back.'
+    : 'Played by this alarm if the radio alone has not got it stopped.';
+
+  const box = $('sounds');
+  box.replaceChildren();
+  for (const t of TONES) {
+    const playing = tonePlaying === t.key;
+    const row = el('div', 'row' + (playing ? ' testing' : ''));
+
+    const play = el('button', 'round' + (playing ? ' on' : ''));
+    play.innerHTML = playing ? ICON_STOP : ICON_PLAY;
+    play.setAttribute('aria-label', (playing ? 'Stop ' : 'Play ') + t.name);
+    play.addEventListener('click', () => {
+      if (playing) { stopTone(); return; }
+      tonePlaying = t.key;
+      call('tonePreviewStart', { sound: t.key });
+      renderSounds();
+    });
+
+    const pick = el('button', 'pick');
+    const text = el('div', 'text');
+    text.appendChild(el('span', 'title', t.name));
+    text.appendChild(el('span', 'sub', playing ? 'Playing…' : t.detail));
+    pick.appendChild(text);
+    if (chosen === t.key) pick.insertAdjacentHTML('beforeend', ICON_TICK);
+    pick.addEventListener('click', () => {
+      if (failure) {
+        state.failureTone = t.key;
+        call('setFailureTone', { sound: t.key });
+      } else {
+        draft.fallbackSound = t.key;
+      }
+      back();
+    });
+
+    row.append(play, pick);
+    box.appendChild(row);
+  }
+}
+
+function stopTone() {
+  if (tonePlaying) call('tonePreviewStop');
+  tonePlaying = '';
+  if (view === 'sounds') renderSounds();
+}
+
+$('failureTone').addEventListener('click', () => { soundTarget = 'failure'; go('sounds'); });
+
 // ---- Reliability check ----------------------------------------------------------------------
 
 const CHECKS = [
@@ -613,14 +875,16 @@ function renderSetup() {
   $('setupIntro').textContent = allOk
     ? 'Everything Android needs is switched on.'
     : 'Android needs these switched on so the alarm always goes off. Tap Fix on each one.';
+  $('failureToneName').textContent = toneName(state.failureTone);
   $('build').textContent = 'Build ' + (window.BUILD || 'local');
 }
 
 function test(badStream) {
-  const alarm = (state.alarms[0] && clone(state.alarms[0])) || newAlarm();
+  const usual = state.alarms.find((a) => !a.quick);
+  const alarm = (usual && clone(usual)) || newAlarm();
   call('testAlarm', { alarm, seconds: 10, badStream }).then((result) => {
     $('testNote').textContent = result.scheduled
-      ? `${badStream ? 'Backup-tone test' : 'Test alarm'} set for ${secFmt.format(new Date(result.at))}. Lock the phone now.`
+      ? `${badStream ? 'Failure-tone test' : 'Test alarm'} set for ${secFmt.format(new Date(result.at))}. Lock the phone now.`
       : 'Could not set the test — fix the items above first.';
   });
 }
@@ -635,16 +899,19 @@ function render(newState) {
   if (view === 'home') renderHome();
   if (view === 'edit') renderEdit();
   if (view === 'stations') renderStations();
+  if (view === 'sounds') renderSounds();
   if (view === 'setup') renderSetup();
 }
 
 const refresh = () => call('getState').then((s) => {
   // Don't let a background refresh undo a favourite that is still being saved.
   if (state && view === 'stations') s.favourites = state.favourites;
+  if (state && view === 'sounds') s.failureTone = state.failureTone;
   render(s);
 }).catch(() => {});
 
 $('addAlarm').addEventListener('click', () => openEditor(newAlarm()));
+$('addQuick').addEventListener('click', () => openEditor(newQuickAlarm()));
 $('openSetup').addEventListener('click', () => go('setup'));
 document.querySelectorAll('[data-back]').forEach((b) => b.addEventListener('click', back));
 

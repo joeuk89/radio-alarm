@@ -5,6 +5,7 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
@@ -43,6 +44,7 @@ public class AlarmPlugin extends Plugin {
 
     // Test-play in the station picker. Uses the same player as the alarm, at normal media volume.
     private ExoPlayer preview;
+    private MediaPlayer tonePreview;
     private volatile String previewUrl = "";
     private volatile String previewStatus = "idle"; // idle, loading, playing, error
 
@@ -55,11 +57,13 @@ public class AlarmPlugin extends Plugin {
     @Override
     protected void handleOnPause() {
         stopPreview();
+        stopTonePreview();
     }
 
     @Override
     protected void handleOnDestroy() {
         stopPreview();
+        stopTonePreview();
     }
 
     // ---- Alarms ---------------------------------------------------------------------------
@@ -76,7 +80,13 @@ public class AlarmPlugin extends Plugin {
             call.reject("No alarm given");
             return;
         }
-        AlarmStore.Alarm alarm = AlarmStore.upsert(getContext(), AlarmStore.Alarm.fromJson(json));
+        AlarmStore.Alarm alarm = AlarmStore.Alarm.fromJson(json);
+        alarm.fired = false;
+        if (alarm.quick) {
+            if (alarm.triggerAt <= 0) alarm.triggerAt = System.currentTimeMillis() + alarm.quickMinutes * 60_000L;
+            AlarmStore.setQuickTemplate(getContext(), alarm);
+        }
+        alarm = AlarmStore.upsert(getContext(), alarm);
         boolean scheduled = AlarmScheduler.sync(getContext());
         JSObject result = state();
         result.put("scheduled", scheduled);
@@ -90,6 +100,27 @@ public class AlarmPlugin extends Plugin {
         AlarmStore.Alarm alarm = AlarmStore.find(context, call.getInt("id", -1));
         if (alarm != null) {
             alarm.enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+            // Switching an alarm off or on forgets any "skip once".
+            alarm.skipDate = "";
+            AlarmStore.upsert(context, alarm);
+        }
+        boolean scheduled = AlarmScheduler.sync(context);
+        JSObject result = state();
+        result.put("scheduled", scheduled);
+        call.resolve(result);
+    }
+
+    /** "Skip once": leaves out the alarm's next occurrence (skip true), or puts it back (false). */
+    @PluginMethod
+    public void skipNext(PluginCall call) {
+        Context context = getContext();
+        AlarmStore.Alarm alarm = AlarmStore.find(context, call.getInt("id", -1));
+        if (alarm != null && alarm.repeats()) {
+            alarm.skipDate = "";
+            if (Boolean.TRUE.equals(call.getBoolean("skip", false))) {
+                long next = AlarmScheduler.nextTrigger(alarm, System.currentTimeMillis());
+                if (next > 0) alarm.skipDate = AlarmScheduler.dateKey(next);
+            }
             AlarmStore.upsert(context, alarm);
         }
         boolean scheduled = AlarmScheduler.sync(context);
@@ -112,6 +143,9 @@ public class AlarmPlugin extends Plugin {
     public void testAlarm(PluginCall call) {
         JSObject json = call.getObject("alarm");
         AlarmStore.Alarm alarm = json != null ? AlarmStore.Alarm.fromJson(json) : new AlarmStore.Alarm();
+        // A test must never be mistaken for a real quick alarm being dismissed.
+        alarm.quick = false;
+        alarm.fired = false;
         int seconds = AlarmStore.clamp(call.getInt("seconds", 60), 5, 3600);
         boolean badStream = Boolean.TRUE.equals(call.getBoolean("badStream", false));
         boolean scheduled = AlarmScheduler.scheduleTest(getContext(), alarm, seconds, badStream);
@@ -130,12 +164,14 @@ public class AlarmPlugin extends Plugin {
             return;
         }
         stopPreview();
+        stopTonePreview();
         Context context = getContext();
         if (!AlarmService.ringing) {
             Intent service = new Intent(context, AlarmService.class)
                 .setAction(AlarmService.ACTION_START)
                 .putExtra(AlarmService.EXTRA_ALARM, json.toString())
-                .putExtra(AlarmService.EXTRA_IN_APP, true);
+                .putExtra(AlarmService.EXTRA_IN_APP, true)
+                .putExtra(AlarmService.EXTRA_FALLBACK_NOW, Boolean.TRUE.equals(call.getBoolean("fallbackNow", false)));
             ContextCompat.startForegroundService(context, service);
         }
         getActivity().startActivity(new Intent(context, AlarmActivity.class));
@@ -156,6 +192,7 @@ public class AlarmPlugin extends Plugin {
     public void cancelSnooze(PluginCall call) {
         AlarmScheduler.cancelSnooze(getContext());
         AlarmService.cancelSnoozedNotification(getContext());
+        AlarmScheduler.sync(getContext());
         call.resolve(state());
     }
 
@@ -175,6 +212,57 @@ public class AlarmPlugin extends Plugin {
         JSArray favourites = call.getArray("favourites");
         if (favourites != null) AlarmStore.setFavourites(getContext(), favourites.toString());
         call.resolve();
+    }
+
+    // ---- Tones ------------------------------------------------------------------------------
+
+    @PluginMethod
+    public void setFailureTone(PluginCall call) {
+        String sound = call.getString("sound", AlarmStore.DEFAULT_TONE);
+        AlarmStore.setFailureTone(getContext(), sound == null ? AlarmStore.DEFAULT_TONE : sound);
+        call.resolve(state());
+    }
+
+    /** Plays one of the bundled tones in the sound picker, at normal media volume. */
+    @PluginMethod
+    public void tonePreviewStart(PluginCall call) {
+        String sound = call.getString("sound", AlarmStore.DEFAULT_TONE);
+        stopPreview();
+        getActivity().runOnUiThread(() -> {
+            releaseTonePreview();
+            if (AlarmService.ringing) return;
+            try {
+                tonePreview = MediaPlayer.create(getContext(), AlarmStore.toneResource(sound));
+                if (tonePreview != null) {
+                    tonePreview.setLooping(true);
+                    tonePreview.start();
+                }
+            } catch (RuntimeException e) {
+                tonePreview = null;
+            }
+        });
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void tonePreviewStop(PluginCall call) {
+        stopTonePreview();
+        call.resolve();
+    }
+
+    private void stopTonePreview() {
+        if (getActivity() != null) getActivity().runOnUiThread(this::releaseTonePreview);
+    }
+
+    private void releaseTonePreview() {
+        if (tonePreview != null) {
+            try {
+                tonePreview.stop();
+            } catch (IllegalStateException ignored) {
+            }
+            tonePreview.release();
+            tonePreview = null;
+        }
     }
 
     // ---- Test-play --------------------------------------------------------------------------
@@ -322,6 +410,7 @@ public class AlarmPlugin extends Plugin {
         Context context = getContext();
         long now = System.currentTimeMillis();
 
+        AlarmScheduler.tidyQuick(context);
         List<AlarmStore.Alarm> alarms = AlarmStore.loadAll(context);
         JSONArray list = new JSONArray();
         long soonest = 0;
@@ -330,6 +419,7 @@ public class AlarmPlugin extends Plugin {
             long next = alarm.enabled ? AlarmScheduler.nextTrigger(alarm, now) : 0;
             try {
                 o.put("next", next);
+                o.put("skipped", alarm.enabled ? AlarmScheduler.skippedTrigger(alarm, now) : 0);
             } catch (JSONException ignored) {
             }
             if (next > 0 && (soonest == 0 || next < soonest)) soonest = next;
@@ -359,6 +449,12 @@ public class AlarmPlugin extends Plugin {
         result.put("snoozeUntil", snoozeUntil > now ? snoozeUntil : 0L);
         result.put("ringing", AlarmService.ringing);
         result.put("checks", checks);
+        result.put("failureTone", AlarmStore.getFailureTone(context));
+        try {
+            String template = AlarmStore.getQuickTemplate(context);
+            if (template != null) result.put("quickTemplate", new JSONObject(template));
+        } catch (JSONException ignored) {
+        }
         return result;
     }
 

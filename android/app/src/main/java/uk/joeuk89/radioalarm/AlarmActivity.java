@@ -90,7 +90,9 @@ public class AlarmActivity extends Activity {
         int now = AlarmService.volumePercent;
         boolean rising = end > start && now < end;
 
-        if (AlarmService.usingBackup) {
+        if (AlarmService.fallbackPlaying) {
+            status.setText("Fallback tone playing");
+        } else if (AlarmService.usingBackup) {
             status.setText("Backup tone · station unavailable");
         } else if (!AlarmService.everPlayed) {
             status.setText("Connecting…");

@@ -53,6 +53,8 @@ public class AlarmService extends Service {
     static final String EXTRA_ALARM = "alarm";
     /** Set when the alarm is started from the app's "Preview alarm now" button. */
     static final String EXTRA_IN_APP = "inApp";
+    /** Set by "Preview fallback": the fallback tone joins in after a few seconds, not minutes. */
+    static final String EXTRA_FALLBACK_NOW = "fallbackNow";
 
     private static final String CHANNEL_RINGING = "alarm_ringing";
     private static final String CHANNEL_STATUS = "alarm_status";
@@ -63,14 +65,22 @@ public class AlarmService extends Service {
     private static final long FALLBACK_AFTER_MS = 10_000;
     /** While on the backup tone, keep trying the station this often. */
     private static final long RETRY_EVERY_MS = 20_000;
-    /** An alarm nobody answers stops by itself after an hour. */
+    /** An alarm nobody answers stops by itself after an hour... */
     private static final long MAX_RING_MS = 60 * 60_000L;
+    /** ...or, when it has a fallback tone, once that tone has played for this long. */
+    private static final long MAX_FALLBACK_MS = 10 * 60_000L;
+    /** The fallback tone eases in, and the radio eases down beneath it, over this long. */
+    private static final long FALLBACK_FADE_MS = 10_000;
+    /** The radio's volume (percent) underneath the fallback tone. */
+    private static final int RADIO_UNDER_FALLBACK = 15;
+    private static final long PREVIEW_FALLBACK_AFTER_MS = 5_000;
     private static final long TICK_MS = 250;
 
     // Read by the lock-screen alarm screen and the web UI.
     public static volatile boolean ringing = false;
     public static volatile boolean inAppPreview = false;
     public static volatile boolean usingBackup = false;
+    public static volatile boolean fallbackPlaying = false;
     public static volatile boolean everPlayed = false;
     public static volatile int volumePercent = 0;
     public static volatile int startPercent = 0;
@@ -91,6 +101,12 @@ public class AlarmService extends Service {
     private long startedAt;
     private long lastGoodAt;
     private long lastRetryAt;
+    /** When the fallback tone is due (ms after the alarm starts), or -1 if this alarm has none. */
+    private long fallbackAfterMs = -1;
+    private long fallbackStartedAt;
+    /** How loud the tone already was when the fallback took it over (0 if it was not playing). */
+    private float fallbackFromGain;
+    private long maxRingMs = MAX_RING_MS;
     private int savedStreamVolume = -1;
 
     @Nullable
@@ -107,7 +123,8 @@ public class AlarmService extends Service {
                 AlarmStore.Alarm requested = AlarmStore.Alarm.fromJsonString(intent.getStringExtra(EXTRA_ALARM));
                 startRinging(requested != null ? requested : new AlarmStore.Alarm(),
                     intent.getBooleanExtra(EXTRA_BAD_STREAM, false),
-                    intent.getBooleanExtra(EXTRA_IN_APP, false));
+                    intent.getBooleanExtra(EXTRA_IN_APP, false),
+                    intent.getBooleanExtra(EXTRA_FALLBACK_NOW, false));
             } else {
                 // Already ringing (e.g. a test fired during an alarm): just keep going.
                 showRingingNotification();
@@ -130,11 +147,19 @@ public class AlarmService extends Service {
 
     // ---- Starting -------------------------------------------------------------------------
 
-    private void startRinging(AlarmStore.Alarm which, boolean badStream, boolean inApp) {
+    private void startRinging(AlarmStore.Alarm which, boolean badStream, boolean inApp, boolean fallbackNow) {
         alarm = which;
         inAppPreview = inApp;
         ringing = true;
         usingBackup = false;
+        fallbackPlaying = false;
+        if (alarm.fallbackEnabled) {
+            fallbackAfterMs = fallbackNow ? PREVIEW_FALLBACK_AFTER_MS : alarm.fallbackAfterMinutes * 60_000L;
+            maxRingMs = fallbackAfterMs + MAX_FALLBACK_MS;
+        } else {
+            fallbackAfterMs = -1;
+            maxRingMs = MAX_RING_MS;
+        }
         everPlayed = false;
         stationName = alarm.stationName;
         startPercent = alarm.startVolume;
@@ -147,7 +172,7 @@ public class AlarmService extends Service {
 
         PowerManager power = getSystemService(PowerManager.class);
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RadioAlarm:ringing");
-        wakeLock.acquire(MAX_RING_MS + 60_000);
+        wakeLock.acquire(maxRingMs + 60_000);
 
         audio = getSystemService(AudioManager.class);
         takeOverAlarmVolume();
@@ -253,14 +278,29 @@ public class AlarmService extends Service {
         float percent = alarm.startVolume + (alarm.endVolume - alarm.startVolume) * progress;
         volumePercent = Math.round(percent);
 
+        if (fallbackAfterMs >= 0 && !fallbackPlaying && elapsed >= fallbackAfterMs) {
+            // The radio has not got the alarm dismissed: bring in the fallback tone.
+            fallbackPlaying = true;
+            fallbackStartedAt = now;
+            fallbackFromGain = tonePlaying() ? gainFor(percent) : 0f;
+            stopTone();
+            startTone(alarm.fallbackSound, fallbackFromGain);
+        }
+        float fade = fallbackPlaying ? Math.min(1f, (now - fallbackStartedAt) / (float) FALLBACK_FADE_MS) : 0f;
+
         boolean streamPlaying = false;
         if (player != null) {
-            player.setVolume(gainFor(percent));
+            // Under the fallback tone the radio drops back so the tone is what is heard.
+            float under = Math.min(percent, RADIO_UNDER_FALLBACK);
+            player.setVolume(gainFor(percent + (under - percent) * fade));
             streamPlaying = player.isPlaying();
         }
         if (tone != null) {
-            // The backup tone follows the alarm's own start, end and ramp exactly.
-            float g = gainFor(percent);
+            // The failure tone follows the alarm's own start, end and ramp exactly; the fallback
+            // tone has a volume of its own.
+            float g = fallbackPlaying
+                ? fallbackFromGain + (gainFor(alarm.fallbackVolume) - fallbackFromGain) * fade
+                : gainFor(percent);
             try {
                 tone.setVolume(g, g);
             } catch (IllegalStateException ignored) {
@@ -280,7 +320,7 @@ public class AlarmService extends Service {
             if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
         }
 
-        if (elapsed > MAX_RING_MS) {
+        if (elapsed > maxRingMs) {
             stopRinging();
             return;
         }
@@ -296,24 +336,38 @@ public class AlarmService extends Service {
         return (float) Math.pow(p, 2.5);
     }
 
+    /** The station has failed or gone silent: play the failure tone until it comes back. */
     private void startBackupTone() {
         if (!ringing || usingBackup) return;
         usingBackup = true;
         lastRetryAt = SystemClock.elapsedRealtime();
+        // If the fallback tone is already playing, that is sound enough.
+        if (!fallbackPlaying) startTone(AlarmStore.getFailureTone(this), gainFor(volumePercent));
+    }
+
+    private void stopBackupTone() {
+        usingBackup = false;
+        if (!fallbackPlaying) stopTone();
+    }
+
+    private boolean tonePlaying() {
+        return tone != null || lastResort != null;
+    }
+
+    private void startTone(String sound, float gain) {
         try {
             android.media.AudioAttributes attributes = new android.media.AudioAttributes.Builder()
                 .setUsage(android.media.AudioAttributes.USAGE_ALARM)
                 .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build();
-            tone = MediaPlayer.create(this, R.raw.backup_tone, attributes, audio.generateAudioSessionId());
+            tone = MediaPlayer.create(this, AlarmStore.toneResource(sound), attributes, audio.generateAudioSessionId());
             if (tone != null) {
                 tone.setLooping(true);
                 AudioDeviceInfo speaker = builtInSpeaker();
                 if (speaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     tone.setPreferredDevice(speaker);
                 }
-                float g = gainFor(volumePercent);
-                tone.setVolume(g, g);
+                tone.setVolume(gain, gain);
                 tone.start();
             }
         } catch (RuntimeException e) {
@@ -333,8 +387,7 @@ public class AlarmService extends Service {
         }
     }
 
-    private void stopBackupTone() {
-        usingBackup = false;
+    private void stopTone() {
         if (tone != null) {
             try {
                 tone.stop();
@@ -360,8 +413,11 @@ public class AlarmService extends Service {
     }
 
     private void stopRinging() {
+        boolean wasPreview = inAppPreview;
         cleanUp();
         AlarmScheduler.cancelSnooze(this);
+        // A quick alarm has done its job once it is stopped.
+        if (!wasPreview) AlarmScheduler.finishQuick(this, alarm);
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
@@ -370,7 +426,9 @@ public class AlarmService extends Service {
         ringing = false;
         inAppPreview = false;
         handler.removeCallbacks(tick);
-        stopBackupTone();
+        usingBackup = false;
+        fallbackPlaying = false;
+        stopTone();
         if (player != null) {
             player.release();
             player = null;

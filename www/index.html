@@ -27,10 +27,16 @@
 
   <section id="alarms" class="alarms"></section>
 
-  <button id="addAlarm" class="button add">
-    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-    Add alarm
-  </button>
+  <div class="pair">
+    <button id="addAlarm" class="button add">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+      Add alarm
+    </button>
+    <button id="addQuick" class="button add">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="7.5"></circle><polyline points="12 9 12 13 14.5 14.5"></polyline><line x1="10" y1="2.5" x2="14" y2="2.5"></line></svg>
+      Quick alarm
+    </button>
+  </div>
 </main>
 
 <!-- 2 · Edit alarm -->
@@ -42,16 +48,34 @@
   </header>
 
   <!-- The time is drawn as plain text; an invisible time field on top opens Android's time picker. -->
-  <div class="time-wrap">
+  <div class="time-wrap" id="editTimeWrap">
     <div id="editTimeText" class="big-time" aria-hidden="true">07:00</div>
     <input id="editTime" class="time-overlay" type="time" value="07:00" aria-label="Alarm time" required>
   </div>
 
-  <div id="editDays" class="days" role="group" aria-label="Repeat on"></div>
-  <div class="days-foot">
-    <span id="editDaysNote" class="muted small"></span>
-    <button id="editAllDays" class="link">Every day</button>
+  <!-- A quick alarm has a length of time instead of a clock time and days. -->
+  <div id="editQuick" class="quick" hidden>
+    <div class="quick-value">
+      <span class="muted">Ring in</span>
+      <input id="editQuickMinutes" class="quick-input" type="number" inputmode="numeric" min="1" max="720" step="1" aria-label="Minutes until the alarm rings">
+      <span class="muted">min</span>
+    </div>
+    <div id="editQuickChips" class="chips" role="group" aria-label="Common lengths"></div>
+    <p id="editQuickNote" class="muted small note"></p>
   </div>
+
+  <div id="editRepeat">
+    <div id="editDays" class="days" role="group" aria-label="Repeat on"></div>
+    <div class="days-foot">
+      <span id="editDaysNote" class="muted small"></span>
+      <button id="editAllDays" class="link">Every day</button>
+    </div>
+  </div>
+
+  <button id="editSkip" class="card row-button" hidden>
+    <span class="stack"><span class="muted small">Skip once</span><span id="editSkipText" class="ellipsis"></span></span>
+    <span id="editSkipAction" class="accent-text small strong"></span>
+  </button>
 
   <button id="editStation" class="card row-button">
     <span class="stack"><span class="muted small">Station</span><span id="editStationName" class="ellipsis">BBC Radio 4</span></span>
@@ -81,8 +105,32 @@
     </div>
   </section>
 
+  <section class="card sliders">
+    <div class="switch-row">
+      <span class="stack"><span id="fallbackLabel">Fallback tone</span><span class="muted small">Joins in if the radio hasn't got you up</span></span>
+      <button id="fallbackEnabled" class="toggle" role="switch" aria-labelledby="fallbackLabel"><span class="track"><span class="thumb"></span></span></button>
+    </div>
+    <div id="fallbackOptions" class="sliders-inner" hidden>
+      <div class="slider">
+        <div class="slider-head"><span id="fallbackAfterLabel">Start after</span><span id="fallbackAfterValue"></span></div>
+        <div id="fallbackAfter" class="range" role="slider" tabindex="0" aria-labelledby="fallbackAfterLabel" data-min="1" data-max="60"><div class="range-track"></div><div class="range-fill"></div><div class="range-thumb"></div></div>
+        <span id="fallbackWarning" class="warning small" hidden></span>
+      </div>
+      <div class="slider">
+        <div class="slider-head"><span id="fallbackVolumeLabel">Tone volume</span><span id="fallbackVolumeValue"></span></div>
+        <div id="fallbackVolume" class="range" role="slider" tabindex="0" aria-labelledby="fallbackVolumeLabel" data-min="5" data-max="100"><div class="range-track"></div><div class="range-fill"></div><div class="range-thumb"></div></div>
+      </div>
+      <button id="fallbackSound" class="inline-row">
+        <span class="stack"><span class="muted small">Sound</span><span id="fallbackSoundName"></span></span>
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#9AA0A6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg>
+      </button>
+      <span class="muted small">The radio drops to a murmur and the tone plays over it until you stop or snooze the alarm. After 10 minutes of the tone, the alarm stops by itself.</span>
+      <button id="fallbackPreview" class="link left-link">Preview the fallback (tone joins after 5 seconds)</button>
+    </div>
+  </section>
+
   <button id="editPreview" class="button">Preview alarm now</button>
-  <p id="editNote" class="muted small note">Plays exactly as the alarm will, starting from the start volume. If the station hasn't started within 10 seconds, a backup tone plays instead.</p>
+  <p id="editNote" class="muted small note">Plays exactly as the alarm will, starting from the start volume. If the station hasn't started within 10 seconds, the failure tone plays instead.</p>
 
   <div class="spacer"></div>
   <div class="pair">
@@ -118,22 +166,42 @@
   <p class="muted small note">Tap a station to choose it for this alarm. Play tests the stream first; the star keeps it in favourites.</p>
 </main>
 
+<!-- 4 · Sound picker (fallback tone of one alarm, or the failure tone for all alarms) -->
+<main class="screen" id="view-sounds" hidden>
+  <header class="bar left">
+    <button class="icon-button back" data-back aria-label="Back">
+      <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"></polyline></svg>
+    </button>
+    <span class="bar-title" id="soundsTitle">Choose sound</span>
+  </header>
+  <p id="soundsIntro" class="muted note left"></p>
+  <section id="sounds" class="card list"></section>
+  <div class="spacer"></div>
+  <p class="muted small note">Play uses the phone's media volume, so it shows the sound, not how loud the alarm will be.</p>
+</main>
+
 <!-- 5 · Reliability check -->
 <main class="screen" id="view-setup" hidden>
   <header class="bar left">
     <button class="icon-button back" data-back aria-label="Back">
       <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"></polyline></svg>
     </button>
-    <span class="bar-title">Reliability check</span>
+    <span class="bar-title">Settings</span>
   </header>
 
   <p id="setupIntro" class="muted note left">Android needs these switched on so the alarm always goes off.</p>
   <section class="card list" id="checks"></section>
 
+  <h2 class="section-title">If a station fails</h2>
+  <button id="failureTone" class="card row-button">
+    <span class="stack"><span class="muted small">Failure tone, for every alarm</span><span id="failureToneName"></span></span>
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#9AA0A6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg>
+  </button>
+
   <h2 class="section-title">Try it</h2>
   <section class="tests">
     <button id="testRadio" class="button">Test alarm in 10 seconds</button>
-    <button id="testBackup" class="button">Test backup tone in 10 seconds</button>
+    <button id="testBackup" class="button">Test failure tone in 10 seconds</button>
     <p id="testNote" class="muted small note">Tap one, then lock the phone to check the whole chain.</p>
   </section>
 
