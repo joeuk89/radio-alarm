@@ -26,8 +26,13 @@ public class AlarmReceiver extends BroadcastReceiver {
         if (AlarmScheduler.ACTION_FIRE.equals(action)) {
             AlarmStore.Alarm alarm = AlarmStore.find(context, intent.getIntExtra(AlarmScheduler.EXTRA_ALARM_ID, -1));
             if (alarm != null && alarm.enabled) {
+                if (alarm.quick) {
+                    // Stays in the list, marked as rung, until it is dismissed.
+                    alarm.fired = true;
+                    AlarmStore.upsert(context, alarm);
+                }
                 alarmJson = alarm.toJson().toString();
-                if (!alarm.repeats()) {
+                if (!alarm.repeats() && !alarm.quick) {
                     // A one-off alarm switches itself off once it has rung.
                     alarm.enabled = false;
                     AlarmStore.upsert(context, alarm);

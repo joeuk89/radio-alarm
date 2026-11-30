@@ -8,6 +8,7 @@ import android.os.Build;
 
 import java.util.Calendar;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Registers alarms with Android using AlarmManager.setAlarmClock(), the mechanism the
@@ -25,6 +26,9 @@ public final class AlarmScheduler {
     static final String KEY_TEST_ALARM = "testAlarm";
     static final String KEY_TEST_BAD = "testBad";
 
+    /** A quick alarm this far past its time without having rung has been missed. */
+    private static final long MISSED_AFTER_MS = 60_000;
+
     private static final int CODE_SNOOZE = 2;
     private static final int CODE_TEST = 3;
     private static final int CODE_SHOW = 10;
@@ -34,8 +38,30 @@ public final class AlarmScheduler {
 
     /** The next time (ms) this alarm should ring, strictly after "now". 0 if it never will. */
     public static long nextTrigger(AlarmStore.Alarm alarm, long now) {
+        return nextTrigger(alarm, now, true);
+    }
+
+    /** The occurrence that "skip once" is currently leaving out, or 0 if there is none. */
+    public static long skippedTrigger(AlarmStore.Alarm alarm, long now) {
+        if (alarm.skipDate.isEmpty() || !alarm.repeats()) return 0;
+        long raw = nextTrigger(alarm, now, false);
+        return raw > 0 && alarm.skipDate.equals(dateKey(raw)) ? raw : 0;
+    }
+
+    /** The local date of a moment, as stored in an alarm's "skipDate". */
+    static String dateKey(long at) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(at);
+        return String.format(Locale.US, "%04d-%02d-%02d",
+            c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH));
+    }
+
+    private static long nextTrigger(AlarmStore.Alarm alarm, long now, boolean honourSkip) {
+        if (alarm.quick) return !alarm.fired && alarm.triggerAt > now ? alarm.triggerAt : 0;
         boolean repeats = alarm.repeats();
-        for (int offset = 0; offset <= 7; offset++) {
+        boolean skipping = honourSkip && repeats && !alarm.skipDate.isEmpty();
+        // Two weeks ahead, so a once-a-week alarm with its next occurrence skipped still finds one.
+        for (int offset = 0; offset <= 14; offset++) {
             Calendar c = Calendar.getInstance();
             c.setTimeInMillis(now);
             c.add(Calendar.DAY_OF_YEAR, offset);
@@ -46,7 +72,9 @@ public final class AlarmScheduler {
             if (c.getTimeInMillis() <= now) continue;
             // Calendar counts Sunday as 1; our list starts on Monday.
             int day = (c.get(Calendar.DAY_OF_WEEK) + 5) % 7;
-            if (!repeats || alarm.days[day]) return c.getTimeInMillis();
+            if (repeats && !alarm.days[day]) continue;
+            if (skipping && alarm.skipDate.equals(dateKey(c.getTimeInMillis()))) continue;
+            return c.getTimeInMillis();
         }
         return 0;
     }
@@ -68,6 +96,12 @@ public final class AlarmScheduler {
         List<AlarmStore.Alarm> alarms = AlarmStore.loadAll(context);
         for (AlarmStore.Alarm alarm : alarms) {
             PendingIntent operation = alarmPendingIntent(context, alarm.id);
+            if (alarm.quick && !alarm.fired && alarm.triggerAt <= now - MISSED_AFTER_MS) {
+                // Its moment passed without it ringing (the phone was off): nothing left to do.
+                cancel(context, operation);
+                AlarmStore.delete(context, alarm.id);
+                continue;
+            }
             long at = alarm.enabled ? nextTrigger(alarm, now) : 0;
             if (at > 0) {
                 ok &= setExact(context, at, operation);
@@ -102,8 +136,33 @@ public final class AlarmScheduler {
     }
 
     public static void cancelSnooze(Context context) {
+        if (AlarmStore.getSnoozeUntil(context) != 0) {
+            // Cancelling the snooze of a quick alarm dismisses it for good.
+            finishQuick(context, AlarmStore.Alarm.fromJsonString(AlarmStore.getString(context, KEY_SNOOZE_ALARM)));
+        }
         AlarmStore.setSnoozeUntil(context, 0);
         cancel(context, simplePendingIntent(context, ACTION_FIRE_SNOOZE, CODE_SNOOZE));
+    }
+
+    /** Deletes a quick alarm that has rung and been dismissed. Does nothing for any other alarm. */
+    public static void finishQuick(Context context, AlarmStore.Alarm alarm) {
+        if (alarm == null || !alarm.quick || !alarm.fired) return;
+        AlarmStore.Alarm stored = AlarmStore.find(context, alarm.id);
+        if (stored != null && stored.quick && stored.fired) AlarmStore.delete(context, alarm.id);
+    }
+
+    /**
+     * Removes quick alarms that rang but were never dismissed properly (say the phone ran out
+     * of battery mid-ring). Called when the app is looking, not while an alarm is starting.
+     */
+    public static void tidyQuick(Context context) {
+        if (AlarmService.ringing || AlarmStore.getSnoozeUntil(context) != 0) return;
+        long now = System.currentTimeMillis();
+        for (AlarmStore.Alarm alarm : AlarmStore.loadAll(context)) {
+            if (alarm.quick && alarm.fired && alarm.triggerAt < now - MISSED_AFTER_MS) {
+                AlarmStore.delete(context, alarm.id);
+            }
+        }
     }
 
     /** A one-off test of the given settings. "badStream" uses an address that cannot work, to prove the backup tone. */

@@ -26,6 +26,21 @@ public final class AlarmStore {
     private static final String PREFS = "alarm_store";
     private static final String KEY_ALARMS = "alarms";
     private static final String KEY_FAVOURITES = "favourites";
+    private static final String KEY_FAILURE_TONE = "failureTone";
+    private static final String KEY_QUICK_TEMPLATE = "quickTemplate";
+
+    /** The bundled tones, by the name the web UI uses for them. The first is the default. */
+    public static final String DEFAULT_TONE = "chime";
+    private static final String[] TONE_KEYS = {
+        "chime", "falling", "two_bells", "pentatonic", "swell", "music_box" };
+    private static final int[] TONE_RESOURCES = {
+        R.raw.backup_tone, R.raw.tone_falling, R.raw.tone_two_bells,
+        R.raw.tone_pentatonic, R.raw.tone_swell, R.raw.tone_music_box };
+
+    public static int toneResource(String key) {
+        for (int i = 0; i < TONE_KEYS.length; i++) if (TONE_KEYS[i].equals(key)) return TONE_RESOURCES[i];
+        return TONE_RESOURCES[0];
+    }
 
     public static final class Alarm {
         public int id = 0;
@@ -43,7 +58,24 @@ public final class AlarmStore {
         public int rampSeconds = 180;
         public int snoozeMinutes = 9;
 
+        /** A quick alarm rings once at "triggerAt" (wall-clock ms) and is deleted once it is dismissed. */
+        public boolean quick = false;
+        public int quickMinutes = 25;
+        public long triggerAt = 0;
+        /** Set once a quick alarm has started ringing; it is then only waiting to be dismissed. */
+        public boolean fired = false;
+
+        /** "yyyy-MM-dd" of the one occurrence to leave out ("skip once"), or empty. */
+        public String skipDate = "";
+
+        /** Optional tone that joins in if the radio alone has not got the alarm dismissed. */
+        public boolean fallbackEnabled = false;
+        public int fallbackAfterMinutes = 10;
+        public String fallbackSound = DEFAULT_TONE;
+        public int fallbackVolume = 70;
+
         public boolean repeats() {
+            if (quick) return false;
             for (boolean d : days) if (d) return true;
             return false;
         }
@@ -65,6 +97,15 @@ public final class AlarmStore {
                 o.put("endVolume", endVolume);
                 o.put("rampSeconds", rampSeconds);
                 o.put("snoozeMinutes", snoozeMinutes);
+                o.put("quick", quick);
+                o.put("quickMinutes", quickMinutes);
+                o.put("triggerAt", triggerAt);
+                o.put("fired", fired);
+                o.put("skipDate", skipDate);
+                o.put("fallbackEnabled", fallbackEnabled);
+                o.put("fallbackAfterMinutes", fallbackAfterMinutes);
+                o.put("fallbackSound", fallbackSound);
+                o.put("fallbackVolume", fallbackVolume);
             } catch (JSONException ignored) {
             }
             return o;
@@ -88,6 +129,15 @@ public final class AlarmStore {
             a.endVolume = clamp(o.optInt("endVolume", a.endVolume), 0, 100);
             a.rampSeconds = clamp(o.optInt("rampSeconds", a.rampSeconds), 0, 3600);
             a.snoozeMinutes = clamp(o.optInt("snoozeMinutes", a.snoozeMinutes), 1, 60);
+            a.quick = o.optBoolean("quick", false);
+            a.quickMinutes = clamp(o.optInt("quickMinutes", a.quickMinutes), 1, 720);
+            a.triggerAt = o.optLong("triggerAt", 0L);
+            a.fired = o.optBoolean("fired", false);
+            a.skipDate = o.optString("skipDate", "");
+            a.fallbackEnabled = o.optBoolean("fallbackEnabled", false);
+            a.fallbackAfterMinutes = clamp(o.optInt("fallbackAfterMinutes", a.fallbackAfterMinutes), 1, 60);
+            a.fallbackSound = o.optString("fallbackSound", DEFAULT_TONE);
+            a.fallbackVolume = clamp(o.optInt("fallbackVolume", a.fallbackVolume), 0, 100);
             return a;
         }
 
@@ -198,6 +248,30 @@ public final class AlarmStore {
 
     public static void setFavourites(Context context, String json) {
         prefs(context).edit().putString(KEY_FAVOURITES, json).apply();
+    }
+
+    // ---- Settings shared by every alarm ---------------------------------------------------------
+
+    /** The tone played when a station fails or goes silent. */
+    public static String getFailureTone(Context context) {
+        return prefs(context).getString(KEY_FAILURE_TONE, DEFAULT_TONE);
+    }
+
+    public static void setFailureTone(Context context, String key) {
+        prefs(context).edit().putString(KEY_FAILURE_TONE, key).apply();
+    }
+
+    /** The settings of the last quick alarm, offered again next time. Null before the first one. */
+    public static String getQuickTemplate(Context context) {
+        return prefs(context).getString(KEY_QUICK_TEMPLATE, null);
+    }
+
+    public static void setQuickTemplate(Context context, Alarm alarm) {
+        JSONObject o = alarm.toJson();
+        o.remove("id");
+        o.remove("triggerAt");
+        o.remove("fired");
+        prefs(context).edit().putString(KEY_QUICK_TEMPLATE, o.toString()).apply();
     }
 
     // ---- Small values -----------------------------------------------------------------------
